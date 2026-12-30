@@ -52,6 +52,10 @@ npm run test:review # uses the review page like a person
 npm run test:film   # makes real films and measures lipsync in the finished file
 ```
 
+## License
+
+[MIT](LICENSE). The parts made by others, listed below, keep their own licenses.
+
 ## Credits
 
 [andrewframes](https://github.com/Bndrwe/andrewframes) (Apache 2.0, in `vendor/af`), Kokoro (Apache 2.0), [three.js](https://threejs.org) and [three-vrm](https://github.com/pixiv/three-vrm) (MIT), [phonemizer.js](https://github.com/xenova/phonemizer.js) (Apache 2.0), [open source avatars](https://github.com/ToxSam/open-source-avatars) (only CC0 ones are used), Bricolage Grotesque and JetBrains Mono (OFL).

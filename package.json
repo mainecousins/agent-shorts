@@ -2,6 +2,7 @@
   "name": "agent-shorts",
   "version": "1.0.0",
   "description": "A lip-synced 3D presenter that shows and tells what your agent changed, with proof.",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "short": "short.mjs"
