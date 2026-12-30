@@ -1,0 +1,18 @@
+{
+  "name": "agent-shorts",
+  "version": "1.0.0",
+  "description": "A lip-synced 3D presenter that shows and tells what your agent changed, with proof.",
+  "type": "module",
+  "bin": {
+    "short": "short.mjs"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec test/unit.test.mjs",
+    "test:review": "node --test --test-force-exit --test-reporter=spec test/review.test.mjs",
+    "test:film": "node --test --test-reporter=spec test/film.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "private": true
+}

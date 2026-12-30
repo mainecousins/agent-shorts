@@ -1,0 +1,1205 @@
+//! Vector paths and the canvas they are painted on.
+//!
+//! The rasterizer accumulates exact signed area per pixel, so edges are
+//! anti-aliased without supersampling. Pixels are premultiplied RGBA floats.
+//! Plain Rattle has no run-time checks, so every float becomes an index only
+//! through `cell`, which clamps first.
+
+use crate::num::{self, fl, narrow, wide};
+
+pub const PI: f32 = 3.14159265358979;
+
+/// A float as an index in `0..=hi`, NaN and infinities included.
+pub fn cell(v: f32, hi: usize) -> usize {
+    if !(v > 0.0) {
+        return 0;
+    }
+    if v >= fl(hi) {
+        return hi;
+    }
+    num::cell(wide(v), hi)
+}
+
+pub fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
+    if v > hi { hi } else if v > lo { v } else { lo }
+}
+
+pub fn sqrt(v: f32) -> f32 {
+    narrow(num::sqrt(wide(v)))
+}
+
+/// A quick square root for gradients: a guess from halving the exponent, then
+/// two Newton steps, good to about 1e-6.
+fn root(v: f32) -> f32 {
+    if !(v > 0.0) {
+        return 0.0;
+    }
+    let mut g = f32::from_bits((v.to_bits() >> 1) + 0x1FBD1DF5);
+    g = 0.5 * (g + v / g);
+    0.5 * (g + v / g)
+}
+
+pub fn floor(v: f32) -> f32 {
+    narrow(num::floor(wide(v)))
+}
+
+pub fn ceil(v: f32) -> f32 {
+    narrow(num::ceil(wide(v)))
+}
+
+pub fn sin(d: f32) -> f32 {
+    narrow(num::sin(wide(d)))
+}
+pub fn cos(d: f32) -> f32 {
+    narrow(num::cos(wide(d)))
+}
+
+#[derive(Clone, Copy)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+pub fn gray(v: f32) -> Color {
+    Color { r: v, g: v, b: v }
+}
+
+impl Color {
+    fn mix(self, o: Color, t: f32) -> Color {
+        Color { r: self.r + (o.r - self.r) * t, g: self.g + (o.g - self.g) * t, b: self.b + (o.b - self.b) * t }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Paint {
+    Solid(Color),
+    /// From (x0, y0) to (x1, y1), in the shape's own space.
+    Linear(f32, f32, f32, f32, Color, Color),
+    /// Center, radius, inner color, outer color.
+    Radial(f32, f32, f32, Color, Color),
+}
+
+/// x' = a x + c y + e, y' = b x + d y + f.
+#[derive(Clone, Copy)]
+pub struct Transform {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+pub const IDENTITY: Transform = Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+
+impl Transform {
+    /// `self` after `o`.
+    pub fn then(&self, o: Transform) -> Transform {
+        Transform {
+            a: self.a * o.a + self.c * o.b,
+            b: self.b * o.a + self.d * o.b,
+            c: self.a * o.c + self.c * o.d,
+            d: self.b * o.c + self.d * o.d,
+            e: self.a * o.e + self.c * o.f + self.e,
+            f: self.b * o.e + self.d * o.f + self.f,
+        }
+    }
+    pub fn translate(&self, x: f32, y: f32) -> Transform {
+        self.then(Transform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y })
+    }
+    pub fn scale(&self, sx: f32, sy: f32) -> Transform {
+        self.then(Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 })
+    }
+    pub fn rotate(&self, deg: f32) -> Transform {
+        let r = deg * PI / 180.0;
+        let (s, c) = (sin(r), cos(r));
+        self.then(Transform { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 })
+    }
+    pub fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
+    }
+    fn stretch(&self) -> f32 {
+        let sx = sqrt(self.a * self.a + self.b * self.b);
+        let sy = sqrt(self.c * self.c + self.d * self.d);
+        if sx > sy { sx } else { sy }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Seg {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+#[derive(Drop)]
+pub struct Path {
+    pub segs: Vec<Seg>,
+}
+
+/// Bezier handle length for a quarter circle.
+const K: f32 = 0.5522847;
+
+impl Path {
+    pub fn new() -> Path {
+        Path { segs: Vec::new() }
+    }
+    pub fn add(&mut self, s: Seg) {
+        self.segs.push(s);
+    }
+
+    pub fn rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
+        let r = clampf(r, 0.0, if w < h { w / 2.0 } else { h / 2.0 });
+        let k = r * K;
+        let mut p = Path::new();
+        p.add(Seg::Move(x + r, y));
+        p.add(Seg::Line(x + w - r, y));
+        p.add(Seg::Cubic(x + w - r + k, y, x + w, y + r - k, x + w, y + r));
+        p.add(Seg::Line(x + w, y + h - r));
+        p.add(Seg::Cubic(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h));
+        p.add(Seg::Line(x + r, y + h));
+        p.add(Seg::Cubic(x + r - k, y + h, x, y + h - r + k, x, y + h - r));
+        p.add(Seg::Line(x, y + r));
+        p.add(Seg::Cubic(x, y + r - k, x + r - k, y, x + r, y));
+        p.add(Seg::Close);
+        p
+    }
+
+    /// An outline of `width` around a rounded rect: the outer contour and the
+    /// inner one reversed, so the middle stays empty.
+    pub fn frame(x: f32, y: f32, w: f32, h: f32, r: f32, width: f32) -> Path {
+        let mut p = Path::new();
+        rect_ring(&mut p, x, y, w, h, r, false);
+        let i = clampf(width, 0.0, if w < h { w / 2.0 } else { h / 2.0 });
+        rect_ring(&mut p, x + i, y + i, w - 2.0 * i, h - 2.0 * i, r - i, true);
+        p
+    }
+
+    pub fn circle(cx: f32, cy: f32, r: f32) -> Path {
+        let k = r * K;
+        let mut p = Path::new();
+        p.add(Seg::Move(cx + r, cy));
+        p.add(Seg::Cubic(cx + r, cy + k, cx + k, cy + r, cx, cy + r));
+        p.add(Seg::Cubic(cx - k, cy + r, cx - r, cy + k, cx - r, cy));
+        p.add(Seg::Cubic(cx - r, cy - k, cx - k, cy - r, cx, cy - r));
+        p.add(Seg::Cubic(cx + k, cy - r, cx + r, cy - k, cx + r, cy));
+        p.add(Seg::Close);
+        p
+    }
+
+    /// The band between radii r0 and r1, from angle a0 to a1 in degrees
+    /// (0 is up, clockwise). A full turn is a ring.
+    pub fn arc(cx: f32, cy: f32, r0: f32, r1: f32, a0: f32, a1: f32) -> Path {
+        let mut p = Path::new();
+        let sweep = a1 - a0;
+        let size = if sweep < 0.0 { -sweep } else { sweep };
+        if size < 0.01 {
+            return p;
+        }
+        let n = cell(size / 4.0 + 1.0, 400) + 2;
+        let full = size >= 359.99;
+        let mut i = 0;
+        while i <= n {
+            let a = (a0 + sweep * fl(i) / fl(n) - 90.0) * PI / 180.0;
+            let (x, y) = (cx + r1 * cos(a), cy + r1 * sin(a));
+            p.add(if i == 0 { Seg::Move(x, y) } else { Seg::Line(x, y) });
+            i += 1;
+        }
+        if full {
+            p.add(Seg::Close);
+        }
+        let mut j = 0;
+        while j <= n {
+            let a = (a1 - sweep * fl(j) / fl(n) - 90.0) * PI / 180.0;
+            let (x, y) = (cx + r0 * cos(a), cy + r0 * sin(a));
+            p.add(if full && j == 0 { Seg::Move(x, y) } else { Seg::Line(x, y) });
+            j += 1;
+        }
+        p.add(Seg::Close);
+        p
+    }
+
+    /// A straight stroke with square ends.
+    pub fn line(x0: f32, y0: f32, x1: f32, y1: f32, width: f32) -> Path {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = sqrt(dx * dx + dy * dy);
+        let mut p = Path::new();
+        if !(len > 0.000001) {
+            return p;
+        }
+        let (nx, ny) = (-dy / len * width / 2.0, dx / len * width / 2.0);
+        p.add(Seg::Move(x0 + nx, y0 + ny));
+        p.add(Seg::Line(x1 + nx, y1 + ny));
+        p.add(Seg::Line(x1 - nx, y1 - ny));
+        p.add(Seg::Line(x0 - nx, y0 - ny));
+        p.add(Seg::Close);
+        p
+    }
+
+    /// Flatten to closed polygons in device space, as flat (x, y) lists.
+    fn flatten(&self, t: &Transform, out: &mut Vec<Vec<f32>>) {
+        let tol = 0.2 / (t.stretch() + 0.000001);
+        let mut cur: Vec<f32> = Vec::new();
+        let (mut sx, mut sy, mut px, mut py) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut i = 0;
+        while i < self.segs.len() {
+            match self.segs[i] {
+                Seg::Move(x, y) => {
+                    close_into(&mut cur, out);
+                    push(&mut cur, t, x, y);
+                    sx = x;
+                    sy = y;
+                    px = x;
+                    py = y;
+                }
+                Seg::Line(x, y) => {
+                    push(&mut cur, t, x, y);
+                    px = x;
+                    py = y;
+                }
+                Seg::Quad(cx, cy, x, y) => {
+                    let dd = (abs(px - 2.0 * cx + x) + abs(py - 2.0 * cy + y)) / 4.0;
+                    let n = cell(sqrt(dd / tol) + 1.0, 64) + 1;
+                    let mut k = 1;
+                    while k <= n {
+                        let u = fl(k) / fl(n);
+                        let v = 1.0 - u;
+                        push(&mut cur, t, v * v * px + 2.0 * u * v * cx + u * u * x, v * v * py + 2.0 * u * v * cy + u * u * y);
+                        k += 1;
+                    }
+                    px = x;
+                    py = y;
+                }
+                Seg::Cubic(ax, ay, bx, by, x, y) => {
+                    let d1 = abs(px - 2.0 * ax + bx) + abs(py - 2.0 * ay + by);
+                    let d2 = abs(ax - 2.0 * bx + x) + abs(ay - 2.0 * by + y);
+                    let dd = if d1 > d2 { d1 } else { d2 } * 0.75;
+                    let n = cell(sqrt(dd / tol) + 1.0, 96) + 1;
+                    let mut k = 1;
+                    while k <= n {
+                        let u = fl(k) / fl(n);
+                        let v = 1.0 - u;
+                        let (b0, b1, b2, b3) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u);
+                        push(&mut cur, t, b0 * px + b1 * ax + b2 * bx + b3 * x, b0 * py + b1 * ay + b2 * by + b3 * y);
+                        k += 1;
+                    }
+                    px = x;
+                    py = y;
+                }
+                Seg::Close => {
+                    close_into(&mut cur, out);
+                    push(&mut cur, t, sx, sy);
+                    px = sx;
+                    py = sy;
+                }
+            }
+            i += 1;
+        }
+        close_into(&mut cur, out);
+    }
+}
+
+fn abs(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+fn push(cur: &mut Vec<f32>, t: &Transform, x: f32, y: f32) {
+    let (a, b) = t.apply(x, y);
+    cur.push(a);
+    cur.push(b);
+}
+
+fn close_into(cur: &mut Vec<f32>, out: &mut Vec<Vec<f32>>) {
+    if cur.len() > 4 {
+        out.push(std::mem::replace(cur, Vec::new()));
+    } else {
+        cur.clear();
+    }
+}
+
+/// Points around a rounded rect, clockwise or reversed, as a closed contour.
+fn rect_ring(p: &mut Path, x: f32, y: f32, w: f32, h: f32, r: f32, rev: bool) {
+    let r = clampf(r, 0.0, if w < h { w / 2.0 } else { h / 2.0 });
+    let n = cell(r / 2.0, 24) + 1;
+    let mut pts: Vec<f32> = Vec::new();
+    let mut c = 0;
+    while c < 4 {
+        let (cx, cy) = if c == 0 { (x + w - r, y + r) } else if c == 1 { (x + w - r, y + h - r) } else if c == 2 { (x + r, y + h - r) } else { (x + r, y + r) };
+        let mut i = 0;
+        while i <= n {
+            let a = (fl(c) * 90.0 - 90.0 + 90.0 * fl(i) / fl(n)) * PI / 180.0;
+            pts.push(cx + r * cos(a));
+            pts.push(cy + r * sin(a));
+            i += 1;
+        }
+        c += 1;
+    }
+    let m = pts.len() / 2;
+    let mut i = 0;
+    while i < m {
+        let j = if rev { m - 1 - i } else { i };
+        let (px, py) = (pts[2 * j], pts[2 * j + 1]);
+        p.add(if i == 0 { Seg::Move(px, py) } else { Seg::Line(px, py) });
+        i += 1;
+    }
+    p.add(Seg::Close);
+}
+
+/// A drawing surface. `layer` and `unlayer` nest offscreen buffers.
+#[derive(Drop)]
+pub struct Canvas {
+    pub w: usize,
+    pub h: usize,
+    /// The frame. Code that writes it directly must call `touch_all` after (as
+    /// motion blur in main.rt does): `clear` re-blanks only the `dirty` box.
+    pub px: Vec<f32>,
+    acc: Vec<f32>,
+    polys: Vec<Vec<f32>>,
+    below: Vec<Vec<f32>>,
+    spare: Vec<Vec<f32>>,
+    // The box drawn into since the innermost layer began (x0, y0, x1, y1), and
+    // the boxes of the layers below. Spare buffers are kept all zero.
+    dirty: (usize, usize, usize, usize),
+    marks: Vec<(usize, usize, usize, usize)>,
+    // One row of the last clear color, copied row by row (a whole frame of it
+    // would cost every worker another frame of memory).
+    blank: Vec<f32>,
+    blank_of: (f32, f32, f32, f32),
+    // Whether clear() has run: from then on, everything outside `dirty` is the clear color.
+    cleared: bool,
+    // Scratch for blur passes, kept between frames so a blurred layer does
+    // not allocate a frame-sized buffer each time. Every element used is written first.
+    scratch: Vec<f32>,
+    pub tf: Transform,
+    pub opacity: f32,
+}
+
+impl Canvas {
+    pub fn new(w: usize, h: usize) -> Canvas {
+        Canvas {
+            w,
+            h,
+            px: zeros(w * h * 4),
+            acc: Vec::new(),
+            polys: Vec::new(),
+            below: Vec::new(),
+            spare: Vec::new(),
+            dirty: (0, 0, w, h),
+            marks: Vec::new(),
+            blank: Vec::new(),
+            blank_of: (0.0, 0.0, 0.0, 0.0),
+            cleared: false,
+            scratch: Vec::new(),
+            tf: IDENTITY,
+            opacity: 1.0,
+        }
+    }
+
+    /// Fills with `c` at alpha `a`, premultiplied.
+    pub fn clear(&mut self, c: Color, a: f32) {
+        let (r, g, b) = (c.r * a, c.g * a, c.b * a);
+        let w = self.w;
+        // Cleared before to the same color: only the box drawn on since then differs.
+        // A layer starts transparent, independent of the canvas's last clear.
+        let base = self.below.len() == 0;
+        let same = base && self.cleared && self.blank_of == (r, g, b, a);
+        let (x0, y0, x1, y1) = if same { self.dirty } else { (0, 0, w, self.h) };
+        let (x1, y1) = (if x1 < w { x1 } else { w }, if y1 < self.h { y1 } else { self.h });
+        if self.blank.len() != w * 4 || self.blank_of != (r, g, b, a) {
+            self.blank = tiled(w * 4, &[r, g, b, a]);
+            self.blank_of = (r, g, b, a);
+        }
+        if x0 < x1 && y0 < y1 {
+            let (row, px) = (&self.blank[x0 * 4..x1 * 4], &mut self.px[..]);
+            let len = (x1 - x0) * 4;
+            let mut p = (y0 * w + x0) * 4;
+            let mut y = y0;
+            while y < y1 {
+                px[p..p + len].copy_from_slice(row);
+                p += w * 4;
+                y += 1;
+            }
+        }
+        // A layer clear can change the cached row without changing the base.
+        self.cleared = base;
+        self.tf = IDENTITY;
+        self.opacity = 1.0;
+        // A filled layer must composite over its parent across the entire frame.
+        self.dirty = if base { (0, 0, 0, 0) } else { (0, 0, w, self.h) };
+    }
+
+    /// Marks the whole frame as drawn on, after changing pixels directly.
+    pub fn touch_all(&mut self) {
+        self.dirty = (0, 0, self.w, self.h);
+    }
+
+    fn touch(&mut self, x0: usize, y0: usize, x1: usize, y1: usize) {
+        self.dirty = union(self.dirty, (x0, y0, x1, y1));
+    }
+
+    /// Accumulates the path's signed area. Gives the device box it touched:
+    /// x, y, width, height.
+    fn raster(&mut self, path: &Path) -> Option<(usize, usize, usize, usize)> {
+        let mut polys = std::mem::replace(&mut self.polys, Vec::new());
+        polys.clear();
+        path.flatten(&self.tf, &mut polys);
+        let (mut x0, mut y0, mut x1, mut y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32);
+        let mut i = 0;
+        while i < polys.len() {
+            let poly = &polys[i][..];
+            let mut k = 0;
+            while k + 1 < poly.len() {
+                let (x, y) = (poly[k], poly[k + 1]);
+                if x < x0 { x0 = x; }
+                if x > x1 { x1 = x; }
+                if y < y0 { y0 = y; }
+                if y > y1 { y1 = y; }
+                k += 2;
+            }
+            i += 1;
+        }
+        if !(x0 < x1 && y0 < y1) {
+            self.polys = polys;
+            return None;
+        }
+        let bx = cell(x0, self.w);
+        let by = cell(y0, self.h);
+        let ex = cell(ceil(x1) + 1.0, self.w);
+        let ey = cell(ceil(y1) + 1.0, self.h);
+        if bx >= ex || by >= ey {
+            self.polys = polys;
+            return None;
+        }
+        let (bw, bh) = (ex - bx, ey - by);
+        let stride = bw + 3;
+        if self.acc.len() < stride * (bh + 1) {
+            self.acc = zeros(stride * (bh + 1));
+        }
+        let xmax = fl(bw) + 1.0;
+        let (fx, fy) = (fl(bx), fl(by));
+        let mut i = 0;
+        let acc = &mut self.acc[..];
+        while i < polys.len() {
+            let poly = &polys[i][..];
+            let n = poly.len();
+            let mut k = 0;
+            while k + 1 < n {
+                let j = if k + 3 < n { k + 2 } else { 0 };
+                let ax = clampf(poly[k] - fx, 0.0, xmax);
+                let cx = clampf(poly[j] - fx, 0.0, xmax);
+                edge(acc, ax, poly[k + 1] - fy, cx, poly[j + 1] - fy, stride, bh);
+                k += 2;
+            }
+            i += 1;
+        }
+        self.polys = polys;
+        Some((bx, by, bw, bh))
+    }
+
+    /// Paints a path with the current transform and opacity.
+    pub fn fill(&mut self, path: &Path, paint: Paint) {
+        let (x0, y0, bw, bh) = match self.raster(path) {
+            Some(b) => b,
+            None => return,
+        };
+        self.touch(x0, y0, x0 + bw, y0 + bh);
+        let stride = bw + 3;
+        let op = self.opacity;
+        // Gradients in device space: t = (p - a) . d * inv for linear; distance / r for radial.
+        let (mut kind, mut ax, mut ay, mut dx, mut dy, mut inv) = (0, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let (mut c0, mut c1) = (gray(0.0), gray(0.0));
+        match paint {
+            Paint::Solid(c) => {
+                c0 = c;
+            }
+            Paint::Linear(px0, py0, px1, py1, a, b) => {
+                let (sx, sy) = self.tf.apply(px0, py0);
+                let (ex, ey) = self.tf.apply(px1, py1);
+                kind = 1;
+                ax = sx;
+                ay = sy;
+                dx = ex - sx;
+                dy = ey - sy;
+                inv = 1.0 / (dx * dx + dy * dy + 0.000001);
+                c0 = a;
+                c1 = b;
+            }
+            Paint::Radial(cx, cy, r, a, b) => {
+                let (sx, sy) = self.tf.apply(cx, cy);
+                kind = 2;
+                ax = sx;
+                ay = sy;
+                inv = 1.0 / (r * self.tf.stretch() + 0.001);
+                c0 = a;
+                c1 = b;
+            }
+        }
+        let (w, acc, px) = (self.w, &mut self.acc[..], &mut self.px[..]);
+        let (r0, g0, b0) = (c0.r, c0.g, c0.b);
+        let (dr, dg, db) = (c1.r - c0.r, c1.g - c0.g, c1.b - c0.b);
+        if kind == 2 {
+            // Radial, in its own loop so no pixel tests the paint's kind.
+            let mut row = 0;
+            let mut yy = fl(y0) + 0.5;
+            while row < bh {
+                let a0 = row * stride;
+                let mut p = ((y0 + row) * w + x0) * 4;
+                let mut s = 0.0f32;
+                let mut xx = fl(x0) + 0.5;
+                let ry = (yy - ay) * (yy - ay);
+                let mut e1 = xx - ax;
+                let mut d1 = root(e1 * e1 + ry);
+                let (mut d, mut step, mut near, mut next) = (0.0f32, 0.0f32, false, 0);
+                let mut col = 0;
+                while col < bw {
+                    if col == next {
+                        d = d1;
+                        e1 += 16.0;
+                        d1 = root(e1 * e1 + ry);
+                        near = d < 32.0 || d1 < 32.0;
+                        step = (d1 - d) * 0.0625;
+                        next = col + 16;
+                    } else if near {
+                        d = root((xx - ax) * (xx - ax) + ry);
+                    } else {
+                        d += step;
+                    }
+                    let e = acc[a0 + col];
+                    if e != 0.0 {
+                        s += e;
+                        acc[a0 + col] = 0.0;
+                    }
+                    let cov = if s < 0.0 { -s } else { s };
+                    if cov > 0.0005 {
+                        let t = d * inv;
+                        let t = if t > 1.0 { 1.0 } else { t };
+                        let (r, g, b) = (r0 + dr * t, g0 + dg * t, b0 + db * t);
+                        let a = (if cov > 1.0 { 1.0 } else { cov }) * op;
+                        if a > 0.99999 {
+                            px[p] = r;
+                            px[p + 1] = g;
+                            px[p + 2] = b;
+                            px[p + 3] = 1.0;
+                        } else {
+                            let k = 1.0 - a;
+                            px[p] = r * a + px[p] * k;
+                            px[p + 1] = g * a + px[p + 1] * k;
+                            px[p + 2] = b * a + px[p + 2] * k;
+                            px[p + 3] = a + px[p + 3] * k;
+                        }
+                    }
+                    p += 4;
+                    xx += 1.0;
+                    col += 1;
+                }
+                acc[a0 + bw] = 0.0;
+                acc[a0 + bw + 1] = 0.0;
+                acc[a0 + bw + 2] = 0.0;
+                yy += 1.0;
+                row += 1;
+            }
+            return;
+        }
+        let mut row = 0;
+        let mut yy = fl(y0) + 0.5;
+        while row < bh {
+            let a0 = row * stride;
+            let mut p = ((y0 + row) * w + x0) * 4;
+            let mut s = 0.0f32;
+            let mut xx = fl(x0) + 0.5;
+            // Solid or linear: radial returned above. The linear gradient's
+            // row term is the same for every pixel in the row.
+            let ty = (yy - ay) * dy;
+            let mut col = 0;
+            while col < bw {
+                let e = acc[a0 + col];
+                if e != 0.0 {
+                    s += e;
+                    acc[a0 + col] = 0.0;
+                }
+                let cov = if s < 0.0 { -s } else { s };
+                if cov > 0.0005 {
+                    let (mut r, mut g, mut b) = (r0, g0, b0);
+                    if kind != 0 {
+                        let t = ((xx - ax) * dx + ty) * inv;
+                        let t = if t > 1.0 { 1.0 } else if t > 0.0 { t } else { 0.0 };
+                        r += dr * t;
+                        g += dg * t;
+                        b += db * t;
+                    }
+                    let a = (if cov > 1.0 { 1.0 } else { cov }) * op;
+                    // Coverage sums to 1 only within rounding: that is opaque too.
+                    if a > 0.99999 {
+                        px[p] = r;
+                        px[p + 1] = g;
+                        px[p + 2] = b;
+                        px[p + 3] = 1.0;
+                    } else {
+                        let k = 1.0 - a;
+                        px[p] = r * a + px[p] * k;
+                        px[p + 1] = g * a + px[p + 1] * k;
+                        px[p + 2] = b * a + px[p + 2] * k;
+                        px[p + 3] = a + px[p + 3] * k;
+                    }
+                }
+                p += 4;
+                xx += 1.0;
+                col += 1;
+            }
+            acc[a0 + bw] = 0.0;
+            acc[a0 + bw + 1] = 0.0;
+            acc[a0 + bw + 2] = 0.0;
+            yy += 1.0;
+            row += 1;
+        }
+    }
+
+    /// Starts drawing into a fresh transparent buffer.
+    pub fn layer(&mut self) {
+        let n = self.w * self.h * 4;
+        let fresh = match self.spare.pop() {
+            Some(b) => b,
+            None => zeros(n),
+        };
+        let under = std::mem::replace(&mut self.px, fresh);
+        self.below.push(under);
+        self.marks.push(self.dirty);
+        self.dirty = (0, 0, 0, 0);
+    }
+
+    /// Ends the innermost layer: blurs it, keeps it only inside `mask` (drawn
+    /// with the current transform) and lays it over what is below at `opacity`.
+    /// Only the box the layer drew into is visited.
+    pub fn unlayer(&mut self, opacity: f32, blur: f32, mask: Option<&Path>) {
+        let under = match self.below.pop() {
+            Some(b) => b,
+            None => return,
+        };
+        let outer = match self.marks.pop() {
+            Some(d) => d,
+            None => (0, 0, self.w, self.h),
+        };
+        let mut top = std::mem::replace(&mut self.px, under);
+        let (w, h) = (self.w, self.h);
+        let mut bx = self.dirty;
+        if blur > 0.5 && bx.0 < bx.2 {
+            blur_rgba(&mut top[..], w, h, blur, &mut self.scratch);
+            bx = (0, 0, w, h);
+        }
+        // The mask's coverage, over the mask's own box.
+        let mut keep: Vec<f32> = Vec::new();
+        let (mut mx, mut my, mut mw, mut mh) = (0, 0, 0, 0);
+        let masked = match mask {
+            Some(m) => {
+                if let Some((x0, y0, bw, bh)) = self.raster(m) {
+                    mx = x0;
+                    my = y0;
+                    mw = bw;
+                    mh = bh;
+                    keep = zeros(bw * bh);
+                    let (stride, acc, kept) = (bw + 3, &mut self.acc[..], &mut keep[..]);
+                    let mut row = 0;
+                    while row < bh {
+                        let mut s = 0.0f32;
+                        let mut col = 0;
+                        while col < bw + 3 {
+                            let a = row * stride + col;
+                            s += acc[a];
+                            acc[a] = 0.0;
+                            if col < bw {
+                                let v = if s < 0.0 { -s } else { s };
+                                kept[row * bw + col] = if v > 1.0 { 1.0 } else { v };
+                            }
+                            col += 1;
+                        }
+                        row += 1;
+                    }
+                }
+                true
+            }
+            None => false,
+        };
+        let (kept, src, px) = (&keep[..], &mut top[..], &mut self.px[..]);
+        let mut y = bx.1;
+        while y < bx.3 {
+            let inrow = masked && y >= my && y < my + mh;
+            let mut x = bx.0;
+            while x < bx.2 {
+                let p = (y * w + x) * 4;
+                let sa = src[p + 3];
+                if sa > 0.0 {
+                    let m = if !masked {
+                        1.0
+                    } else if inrow && x >= mx && x < mx + mw {
+                        kept[(y - my) * mw + x - mx]
+                    } else {
+                        0.0
+                    };
+                    let a = opacity * m;
+                    if sa * a > 0.0002 {
+                        let k = 1.0 - sa * a;
+                        px[p] = src[p] * a + px[p] * k;
+                        px[p + 1] = src[p + 1] * a + px[p + 1] * k;
+                        px[p + 2] = src[p + 2] * a + px[p + 2] * k;
+                        px[p + 3] = sa * a + px[p + 3] * k;
+                    }
+                    src[p] = 0.0;
+                    src[p + 1] = 0.0;
+                    src[p + 2] = 0.0;
+                    src[p + 3] = 0.0;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        // Blur leaves faint color where alpha rounds to zero: clear it all.
+        if blur > 0.5 && self.dirty.0 < self.dirty.2 {
+            let n = w * h * 4;
+            let mut i = 0;
+            while i < n {
+                src[i] = 0.0;
+                i += 1;
+            }
+        }
+        self.spare.push(top);
+        self.dirty = if bx.0 < bx.2 { union(outer, bx) } else { outer };
+    }
+
+    /// A soft darkening toward the corners.
+    pub fn vignette(&mut self, strength: f32) {
+        self.touch_all();
+        let (cx, cy) = (fl(self.w) / 2.0, fl(self.h) / 2.0);
+        let inv = 1.0 / (cx * cx + cy * cy);
+        let (w, h, px) = (self.w, self.h, &mut self.px[..]);
+        let mut y = 0;
+        let mut dy = 0.5 - cy;
+        while y < h {
+            let mut x = 0;
+            let mut dx = 0.5 - cx;
+            while x < w {
+                let d = (dx * dx + dy * dy) * inv;
+                let k = 1.0 - strength * d * d;
+                let p = (y * w + x) * 4;
+                px[p] *= k;
+                px[p + 1] *= k;
+                px[p + 2] *= k;
+                dx += 1.0;
+                x += 1;
+            }
+            dy += 1.0;
+            y += 1;
+        }
+    }
+
+    /// Writes `ch` bytes a pixel, 8-bit gray (1), RGB (3) or premultiplied
+    /// RGBA (4), with a 4x4 ordered dither and, except for RGBA, grain.
+    pub fn bytes(&self, out: &mut Vec<u8>, ch: usize, grain: f32, seed: u32) {
+        let gray_only = ch == 1;
+        let grain = if ch == 4 { 0.0 } else { grain * 255.0 };
+        if out.len() != self.w * self.h * ch {
+            *out = zero_bytes(self.w * self.h * ch);
+        }
+        if ch == 3 && grain == 0.0 {
+            self.rgb(out, seed);
+            return;
+        }
+        let salt = hash(seed.wrapping_mul(2654435761));
+        let (w, h, px, o) = (self.w, self.h, &self.px[..], &mut out[..]);
+        let mut y = 0;
+        while y < h {
+            let row = ((y + seed as usize) & 3) * 4;
+            // Dither in levels (0..255 scale).
+            let mut dither = [0.0f32; 4];
+            let mut k = 0;
+            while k < 4 {
+                dither[k] = BAYER[row + k] / 16.0 - 0.47;
+                k += 1;
+            }
+            let mut x = 0;
+            while x < w {
+                let i = y * w + x;
+                let p = i * 4;
+                // Without grain, a pixel equal to the one four to its left (same dither phase) gets the same bytes.
+                if grain == 0.0 && x >= 4 && px[p] == px[p - 16] && px[p + 1] == px[p - 15] && px[p + 2] == px[p - 14] && px[p + 3] == px[p - 13] {
+                    let mut c = 0;
+                    while c < ch {
+                        o[i * ch + c] = o[(i - 4) * ch + c];
+                        c += 1;
+                    }
+                } else {
+                    // 23 random bits as a float in [1, 2), so no int-to-float conversion runs per pixel.
+                    let g = if grain > 0.0 { (f32::from_bits(0x3F800000 | (hash(i as u32 ^ salt) & 0x7FFFFF)) - 1.5) * grain } else { 0.0 };
+                    let d = dither[x & 3] + g;
+                    if gray_only {
+                        let q = level((0.2126 * px[p] + 0.7152 * px[p + 1] + 0.0722 * px[p + 2]) * 255.0 + d);
+                        o[i] = ((q + 8388608.0f32).to_bits() & 255) as u8;
+                    } else if ch == 4 {
+                        // Premultiplied: no channel may pass alpha, dither or not.
+                        let qa = level(px[p + 3] * 255.0);
+                        let qr = level(px[p] * 255.0 + d);
+                        let qg = level(px[p + 1] * 255.0 + d);
+                        let qb = level(px[p + 2] * 255.0 + d);
+                        let qr = if qr > qa { qa } else { qr };
+                        let qg = if qg > qa { qa } else { qg };
+                        let qb = if qb > qa { qa } else { qb };
+                        let rg = (qr * 256.0 + qg + 8388608.0f32).to_bits();
+                        let ba = (qb * 256.0 + qa + 8388608.0f32).to_bits();
+                        o[i * 4] = ((rg >> 8) & 255) as u8;
+                        o[i * 4 + 1] = (rg & 255) as u8;
+                        o[i * 4 + 2] = ((ba >> 8) & 255) as u8;
+                        o[i * 4 + 3] = (ba & 255) as u8;
+                    } else {
+                        // Three whole levels packed into one float below 2^24, exact, then unpacked from its bits.
+                        let (r, g, b) = (px[p] * 255.0 + d, px[p + 1] * 255.0 + d, px[p + 2] * 255.0 + d);
+                        // level(), written out: clamp to 0..255, round by adding and taking away 2^23.
+                        let r = (if r > 255.0 { 255.0 } else if r > 0.0 { r } else { 0.0 }) + 8388608.0f32 - 8388608.0f32;
+                        let g = (if g > 255.0 { 255.0 } else if g > 0.0 { g } else { 0.0 }) + 8388608.0f32 - 8388608.0f32;
+                        let b = (if b > 255.0 { 255.0 } else if b > 0.0 { b } else { 0.0 }) + 8388608.0f32 - 8388608.0f32;
+                        let c = r * 65536.0 + g * 256.0 + b;
+                        let bits = c.to_bits();
+                        let v = if bits == 0 { 0 } else { ((bits & 0x7FFFFF) | 0x800000) >> (150 - (bits >> 23)) };
+                        o[i * 3] = ((v >> 16) & 255) as u8;
+                        o[i * 3 + 1] = ((v >> 8) & 255) as u8;
+                        o[i * 3 + 2] = (v & 255) as u8;
+                    }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    /// bytes() for 8-bit RGB without grain, the common case, with fewer steps a pixel.
+    fn rgb(&self, out: &mut Vec<u8>, seed: u32) {
+        let (w, h) = (self.w, self.h);
+        // Outside the box drawn on since the clear, every pixel is the clear color: its bytes are
+        // copied from one converted row per dither phase.
+        let cleared = self.cleared && self.below.len() == 0;
+        let (bx0, by0, bx1, by1) = if cleared { self.dirty } else { (0, 0, w, h) };
+        let (bx0, bx1) = if bx0 < bx1 { (bx0, bx1) } else { (0, 0) };
+        let mut plain: Vec<u8> = Vec::new();
+        if cleared {
+            let (r, g, b, _) = self.blank_of;
+            let mut ph = 0;
+            while ph < 4 {
+                let mut unit = [0u8; 12];
+                let mut k = 0;
+                while k < 4 {
+                    let d = BAYER[ph * 4 + k] / 16.0 - 0.47;
+                    unit[k * 3] = byte_of(r * 255.0 + d);
+                    unit[k * 3 + 1] = byte_of(g * 255.0 + d);
+                    unit[k * 3 + 2] = byte_of(b * 255.0 + d);
+                    k += 1;
+                }
+                let start = plain.len();
+                while plain.len() - start + 12 <= w * 3 {
+                    plain.extend_from_slice(&unit);
+                }
+                let rest = w * 3 - (plain.len() - start);
+                plain.extend_from_slice(&unit[..rest]);
+                ph += 1;
+            }
+        }
+        let (px, o) = (&self.px[..], &mut out[..]);
+        let mut y = 0;
+        while y < h {
+            let ph = (y + seed as usize) & 3;
+            let row = ph * 4;
+            let q0 = y * w * 3;
+            let inside = !cleared || (y >= by0 && y < by1);
+            let (xa, xb) = if inside { (bx0, bx1) } else { (0, 0) };
+            if cleared {
+                let t = &plain[ph * w * 3..(ph + 1) * w * 3];
+                if xa >= xb {
+                    o[q0..q0 + w * 3].copy_from_slice(t);
+                } else {
+                    o[q0..q0 + xa * 3].copy_from_slice(&t[..xa * 3]);
+                    o[q0 + xb * 3..q0 + w * 3].copy_from_slice(&t[xb * 3..]);
+                }
+            }
+            let dither = [BAYER[row] / 16.0 - 0.47, BAYER[row + 1] / 16.0 - 0.47, BAYER[row + 2] / 16.0 - 0.47, BAYER[row + 3] / 16.0 - 0.47];
+            let mut x = xa;
+            let mut p = (y * w + x) * 4;
+            let mut q = q0 + x * 3;
+            // After a pixel differs from the one four to its left, the next 7 skip the test: it
+            // seldom passes inside a gradient. A copy and a conversion give the same bytes.
+            let mut skip = 0;
+            while x < xb {
+                let same = if skip > 0 {
+                    skip -= 1;
+                    false
+                } else if x >= 4 && px[p] == px[p - 16] && px[p + 1] == px[p - 15] && px[p + 2] == px[p - 14] && px[p + 3] == px[p - 13] {
+                    true
+                } else {
+                    skip = 7;
+                    false
+                };
+                if same {
+                    o[q] = o[q - 12];
+                    o[q + 1] = o[q - 11];
+                    o[q + 2] = o[q - 10];
+                } else {
+                    let d = dither[x & 3];
+                    let (r, g, b) = (px[p] * 255.0 + d, px[p + 1] * 255.0 + d, px[p + 2] * 255.0 + d);
+                    let r = (if r > 255.0 { 255.0 } else if r > 0.0 { r } else { 0.0 }) + 8388608.0f32 - 8388608.0f32;
+                    let g = (if g > 255.0 { 255.0 } else if g > 0.0 { g } else { 0.0 }) + 8388608.0f32 - 8388608.0f32;
+                    let b = (if b > 255.0 { 255.0 } else if b > 0.0 { b } else { 0.0 }) + 8388608.0f32 - 8388608.0f32;
+                    let bits = (r * 65536.0 + g * 256.0 + b).to_bits();
+                    let v = if bits == 0 { 0 } else { ((bits & 0x7FFFFF) | 0x800000) >> (150 - (bits >> 23)) };
+                    o[q] = (v >> 16) as u8;
+                    o[q + 1] = ((v >> 8) & 255) as u8;
+                    o[q + 2] = (v & 255) as u8;
+                }
+                p += 4;
+                q += 3;
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}
+
+/// n copies of `unit` (whose length must divide 4096), appended a 4096-value
+/// block at a time: under stage0, Vec's bulk copy is far faster than one
+/// element at a time.
+pub fn tiled(n: usize, unit: &[f32]) -> Vec<f32> {
+    let mut block: Vec<f32> = Vec::with_capacity(4096);
+    while block.len() < 4096 && unit.len() > 0 {
+        block.push(unit[block.len() % unit.len()]);
+    }
+    let mut out: Vec<f32> = Vec::with_capacity(n);
+    while out.len() + 4096 <= n {
+        out.extend_from_slice(&block);
+    }
+    let rest = n - out.len();
+    out.extend_from_slice(&block[..rest]);
+    out
+}
+
+pub fn zeros(n: usize) -> Vec<f32> {
+    tiled(n, &[0.0])
+}
+
+pub fn zero_bytes(n: usize) -> Vec<u8> {
+    let block: [u8; 4096] = [0; 4096];
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    while out.len() + 4096 <= n {
+        out.extend_from_slice(&block);
+    }
+    let rest = n - out.len();
+    out.extend_from_slice(&block[..rest]);
+    out
+}
+
+fn union(a: (usize, usize, usize, usize), b: (usize, usize, usize, usize)) -> (usize, usize, usize, usize) {
+    if a.0 >= a.2 || a.1 >= a.3 {
+        return b;
+    }
+    if b.0 >= b.2 || b.1 >= b.3 {
+        return a;
+    }
+    (if a.0 < b.0 { a.0 } else { b.0 }, if a.1 < b.1 { a.1 } else { b.1 }, if a.2 > b.2 { a.2 } else { b.2 }, if a.3 > b.3 { a.3 } else { b.3 })
+}
+
+/// A level (0..255 scale, dither included) as a byte.
+fn byte_of(y: f32) -> u8 {
+    ((level(y) + 8388608.0f32).to_bits() & 255) as u8
+}
+
+/// y clamped to 0..255 and rounded to a whole level, as a float: adding and
+/// taking away 2^23 rounds it.
+fn level(y: f32) -> f32 {
+    let y = if y > 255.0 { 255.0 } else if y > 0.0 { y } else { 0.0 };
+    (y + 8388608.0f32) - 8388608.0f32
+}
+
+const BAYER: [f32; 16] = [0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0];
+
+
+pub fn hash(v: u32) -> u32 {
+    let mut x = v ^ (v >> 16);
+    x = x.wrapping_mul(0x7feb352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846ca68b);
+    x ^ (x >> 16)
+}
+
+/// One edge's signed area, spread over the cells it crosses (font-rs style).
+fn edge(acc: &mut [f32], x0: f32, y0: f32, x1: f32, y1: f32, stride: usize, h: usize) {
+    if abs(y0 - y1) <= 0.000001 {
+        return;
+    }
+    let (dir, ax, ay, bx, by) = if y0 < y1 { (1.0f32, x0, y0, x1, y1) } else { (-1.0f32, x1, y1, x0, y0) };
+    if by <= 0.0 || ay >= fl(h) {
+        return;
+    }
+    let dxdy = (bx - ax) / (by - ay);
+    let mut x = ax;
+    let first = if ay < 0.0 {
+        x -= ay * dxdy;
+        0
+    } else {
+        cell(ay, h)
+    };
+    let last = cell(ceil(by), h);
+    let mut y = first;
+    let mut fy = fl(first);
+    while y < last {
+        let row = y * stride;
+        let top = if fy > ay { fy } else { ay };
+        let bot = if fy + 1.0 < by { fy + 1.0 } else { by };
+        let dy = bot - top;
+        let xn = x + dxdy * dy;
+        let d = dy * dir;
+        let (lo, hi) = if x < xn { (x, xn) } else { (xn, x) };
+        let lo = if lo < 0.0 { 0.0 } else { lo };
+        let lof = floor(lo);
+        let li = cell(lof, stride - 3);
+        let hic = ceil(hi);
+        let hi_i = cell(hic, stride - 2);
+        if hi_i <= li + 1 {
+            let m = 0.5 * (x + xn) - lof;
+            acc[row + li] += d - d * m;
+            acc[row + li + 1] += d * m;
+        } else {
+            let s = 1.0 / (hi - lo);
+            let f0 = lo - lof;
+            let a0 = 0.5 * s * (1.0 - f0) * (1.0 - f0);
+            let f1 = hi - hic + 1.0;
+            let am = 0.5 * s * f1 * f1;
+            acc[row + li] += d * a0;
+            if hi_i == li + 2 {
+                acc[row + li + 1] += d * (1.0 - a0 - am);
+            } else {
+                let a1 = s * (1.5 - f0);
+                acc[row + li + 1] += d * (a1 - a0);
+                let mut xi = li + 2;
+                while xi + 1 < hi_i {
+                    acc[row + xi] += d * s;
+                    xi += 1;
+                }
+                let a2 = a1 + fl(hi_i - li - 3) * s;
+                acc[row + hi_i - 1] += d * (1.0 - a2 - am);
+            }
+            acc[row + hi_i] += d * am;
+        }
+        x = xn;
+        fy += 1.0;
+        y += 1;
+    }
+}
+
+/// About a gaussian: three box passes each way. Big radii run on a smaller copy,
+/// so the cost stays flat as the blur grows.
+fn blur_rgba(buf: &mut [f32], w: usize, h: usize, radius: f32, scratch: &mut Vec<f32>) {
+    let mut f = 1;
+    while radius / fl(f) > 6.0 && f < 16 {
+        f *= 2;
+    }
+    if f == 1 {
+        boxes(buf, w, h, radius, scratch);
+        return;
+    }
+    let (sw, sh) = ((w + f - 1) / f, (h + f - 1) / f);
+    let mut small_vec = zeros(sw * sh * 4);
+    let small = &mut small_vec[..];
+    let inv = 1.0 / fl(f * f);
+    // Row by row, in the same order as a flat pass, so the sums round the same way.
+    let mut y = 0;
+    let mut i = 0;
+    while y < h {
+        let srow = (y / f) * sw;
+        let mut x = 0;
+        while x < w {
+            let s = (srow + x / f) * 4;
+            let mut k = 0;
+            while k < 4 {
+                small[s + k] += buf[i + k] * inv;
+                k += 1;
+            }
+            i += 4;
+            x += 1;
+        }
+        y += 1;
+    }
+    boxes(small, sw, sh, radius / fl(f), scratch);
+    // Where each column samples the small copy, worked out once per column.
+    let (mut xas, mut txs) = (Vec::new(), Vec::new());
+    let mut x = 0;
+    while x < w {
+        let fx = clampf((fl(x) + 0.5) / fl(f) - 0.5, 0.0, fl(sw - 1));
+        xas.push(cell(fx, sw - 1));
+        txs.push(fx - fl(cell(fx, sw - 1)));
+        x += 1;
+    }
+    let (xas, txs) = (&xas[..], &txs[..]);
+    let mut y = 0;
+    while y < h {
+        let fy = clampf((fl(y) + 0.5) / fl(f) - 0.5, 0.0, fl(sh - 1));
+        let ya = cell(fy, sh - 1);
+        let yb = if ya + 1 < sh { ya + 1 } else { ya };
+        let ty = fy - fl(ya);
+        let mut x = 0;
+        while x < w {
+            let (xa, tx) = (xas[x], txs[x]);
+            let xb = if xa + 1 < sw { xa + 1 } else { xa };
+            let i = y * w + x;
+            let mut k = 0;
+            while k < 4 {
+                let top = small[(ya * sw + xa) * 4 + k] * (1.0 - tx) + small[(ya * sw + xb) * 4 + k] * tx;
+                let bot = small[(yb * sw + xa) * 4 + k] * (1.0 - tx) + small[(yb * sw + xb) * 4 + k] * tx;
+                buf[i * 4 + k] = top * (1.0 - ty) + bot * ty;
+                k += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn boxes(buf: &mut [f32], w: usize, h: usize, radius: f32, scratch: &mut Vec<f32>) {
+    let r = cell(radius * 0.6, 4096) + 1;
+    if scratch.len() < buf.len() {
+        *scratch = zeros(buf.len());
+    }
+    // The first pass writes every element of tmp before anything reads it.
+    let tmp = &mut scratch[..buf.len()];
+    let mut pass = 0;
+    while pass < 3 {
+        box_pass(buf, tmp, w, h, r, 4, w * 4);
+        box_pass(tmp, buf, h, w, r, w * 4, 4);
+        pass += 1;
+    }
+}
+
+/// A running box sum along lines of `n` pixels, `step` apart, for `lines` lines
+/// starting `skip` apart. Edges repeat outward.
+fn box_pass(src: &[f32], dst: &mut [f32], n: usize, lines: usize, r: usize, step: usize, skip: usize) {
+    let inv = 1.0 / fl(2 * r + 1);
+    let mut l = 0;
+    while l < lines {
+        let base = l * skip;
+        let mut k = 0;
+        while k < 4 {
+            let mut sum = src[base + k] * fl(r);
+            let mut i = 0;
+            while i <= r {
+                sum += src[base + (if i < n { i } else { n - 1 }) * step + k];
+                i += 1;
+            }
+            let mut x = 0;
+            while x < n {
+                dst[base + x * step + k] = sum * inv;
+                let add = if x + r + 1 < n { x + r + 1 } else { n - 1 };
+                let sub = if x >= r { x - r } else { 0 };
+                sum += src[base + add * step + k] - src[base + sub * step + k];
+                x += 1;
+            }
+            k += 1;
+        }
+        l += 1;
+    }
+}

@@ -1,0 +1,5 @@
+node_modules/
+.claude/
+*.mp4
+/*.jpg
+/demo/
